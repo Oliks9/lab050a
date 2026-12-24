@@ -1,0 +1,113 @@
+#!/usr/bin/python3
+"""Наблюдать heartbeat контрольной службы control050 и считать разрывы.
+
+Пример:
+    lab050a-monitor 15 /srv/lab050a/evidence/p3-cpu-control.json
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HEARTBEAT = Path("/srv/lab050a/control/heartbeat.json")
+
+
+def read_heartbeat() -> dict | None:
+    try:
+        data = json.loads(HEARTBEAT.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def service_active() -> bool:
+    try:
+        result = subprocess.run(
+            ["systemctl", "is-active", "control050.service"],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        return result.stdout.strip() == "active"
+    except OSError:
+        return False
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) not in {2, 3}:
+        print("usage: lab050a-monitor <seconds> [output.json]", file=sys.stderr)
+        return 2
+    try:
+        duration = float(argv[1])
+    except ValueError:
+        print("duration must be numeric", file=sys.stderr)
+        return 2
+    if not 0.5 <= duration <= 600:
+        print("duration must be in [0.5, 600]", file=sys.stderr)
+        return 2
+
+    output = Path(argv[2]) if len(argv) == 3 else None
+    observed: list[float] = []
+    gaps: list[float] = []
+    resource_ok = True
+    reads_start = None
+    reads_end = None
+    samples = 0
+    last_seen = None
+    started_wall = time.time()
+    deadline = time.monotonic() + duration
+
+    while time.monotonic() < deadline:
+        hb = read_heartbeat()
+        samples += 1
+        if hb:
+            ts = hb.get("timestamp")
+            if isinstance(ts, (int, float)) and ts != last_seen:
+                observed.append(float(ts))
+                last_seen = ts
+                if not hb.get("resource_ok", False):
+                    resource_ok = False
+                if reads_start is None:
+                    reads_start = hb.get("resource_reads")
+                reads_end = hb.get("resource_reads")
+        time.sleep(0.2)
+
+    observed.sort()
+    for previous, current in zip(observed, observed[1:]):
+        gaps.append(current - previous)
+
+    summary = {
+        "duration_requested_seconds": duration,
+        "wall_started": started_wall,
+        "wall_finished": time.time(),
+        "samples": samples,
+        "heartbeats_observed": len(observed),
+        "heartbeat_first": observed[0] if observed else None,
+        "heartbeat_last": observed[-1] if observed else None,
+        "max_gap_seconds": round(max(gaps), 3) if gaps else None,
+        "resource_ok_all_observed": resource_ok,
+        "resource_reads_start": reads_start,
+        "resource_reads_end": reads_end,
+        "control050_active_at_end": service_active(),
+    }
+
+    text = json.dumps(summary, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+    if output is not None:
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(text, encoding="utf-8")
+        try:
+            output.chmod(0o640)
+        except OSError:
+            pass
+    print(text, end="")
+    if not observed or not resource_ok or not summary["control050_active_at_end"]:
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

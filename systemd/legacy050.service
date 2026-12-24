@@ -1,0 +1,24 @@
+[Unit]
+Description=Lab 050-A legacy job worker model
+After=local-fs.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -B /opt/lab050a/legacy/legacy-job.py --root /srv/lab050a
+WorkingDirectory=/srv/lab050a/work
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=HOME=/srv/lab050a/work
+Environment=TMPDIR=/srv/lab050a/tmp
+
+Restart=on-failure
+RestartSec=1s
+TimeoutStopSec=5s
+UMask=0027
+LimitCORE=0
+SyslogIdentifier=legacy050
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

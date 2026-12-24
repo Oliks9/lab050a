@@ -1,0 +1,128 @@
+#!/usr/bin/python3
+"""Положить тестовое задание в inbox службы legacy050."""
+
+from __future__ import annotations
+
+import getpass
+import json
+import os
+import sys
+import time
+import uuid
+from datetime import datetime
+from pathlib import Path
+
+INBOX = Path("/srv/lab050a/inbox")
+ALLOWED = {"echo", "access", "version", "cpu", "memory", "crash", "malformed"}
+
+
+def usage() -> None:
+    print(
+        "usage:\n"
+        "  lab050a-submit echo <message>\n"
+        "  lab050a-submit access\n"
+        "  lab050a-submit version\n"
+        "  lab050a-submit cpu <cpu-seconds>\n"
+        "  lab050a-submit memory <megabytes>\n"
+        "  lab050a-submit crash\n"
+        "  lab050a-submit malformed\n",
+        file=sys.stderr,
+    )
+
+
+def new_job_id() -> str:
+    stamp = datetime.now().strftime("%Y%m%dT%H%M%S")
+    return f"{stamp}-{os.getpid()}-{uuid.uuid4().hex[:6]}"
+
+
+def write_job_file(job_id: str, job_type: str, param, raw: bool = False) -> Path:
+    target = INBOX / f"{job_id}.job.json"
+    tmp = INBOX / f".{job_id}.tmp"
+    os.umask(0o027)
+
+    if raw:
+        payload_text = f'{{"id": "{job_id}", "type": "echo", '
+        with open(target, "x", encoding="utf-8") as fh:
+            fh.write(payload_text)
+        os.chmod(target, 0o640)
+        return target
+
+    payload = {
+        "id": job_id,
+        "type": job_type,
+        "param": param,
+        "submitted_by": getpass.getuser(),
+        "created_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+    }
+    with open(tmp, "x", encoding="utf-8") as fh:
+        json.dump(payload, fh, ensure_ascii=False, indent=2, sort_keys=True)
+        fh.write("\n")
+    os.chmod(tmp, 0o640)
+    os.replace(tmp, target)
+    return target
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) < 2:
+        usage()
+        return 2
+
+    job_type = argv[1]
+    if job_type not in ALLOWED:
+        print(f"unknown job type: {job_type}", file=sys.stderr)
+        usage()
+        return 2
+
+    if job_type == "echo":
+        if len(argv) < 3:
+            print("echo requires a message", file=sys.stderr)
+            return 2
+        param = " ".join(argv[2:])
+        if len(param) > 4096:
+            print("echo message is too long", file=sys.stderr)
+            return 2
+    elif job_type == "cpu":
+        if len(argv) != 3:
+            print("cpu requires one argument: CPU seconds", file=sys.stderr)
+            return 2
+        try:
+            param = float(argv[2])
+        except ValueError:
+            print("cpu seconds must be numeric", file=sys.stderr)
+            return 2
+        if not 0.1 <= param <= 30.0:
+            print("cpu seconds must be in [0.1, 30]", file=sys.stderr)
+            return 2
+    elif job_type == "memory":
+        if len(argv) != 3:
+            print("memory requires one argument: megabytes", file=sys.stderr)
+            return 2
+        try:
+            param = int(argv[2])
+        except ValueError:
+            print("memory MB must be an integer", file=sys.stderr)
+            return 2
+        if not 1 <= param <= 512:
+            print("memory MB must be in [1, 512]", file=sys.stderr)
+            return 2
+    elif job_type in {"access", "version", "crash", "malformed"}:
+        if len(argv) != 2:
+            print(f"{job_type} takes no arguments", file=sys.stderr)
+            return 2
+        param = None
+    else:
+        return 2
+
+    job_id = new_job_id()
+    try:
+        path = write_job_file(job_id, job_type, param, raw=(job_type == "malformed"))
+    except OSError as exc:
+        print(f"cannot write job: {exc}", file=sys.stderr)
+        return 1
+
+    print(job_id)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

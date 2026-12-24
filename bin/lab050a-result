@@ -1,0 +1,38 @@
+#!/usr/bin/python3
+"""Дождаться результата задания legacy050 и вывести его JSON."""
+
+from __future__ import annotations
+
+import sys
+import time
+from pathlib import Path
+
+OUTBOX = Path("/srv/lab050a/outbox")
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) not in {2, 3}:
+        print("usage: lab050a-result <job-id> [timeout-seconds]", file=sys.stderr)
+        return 2
+
+    job_id = argv[1]
+    try:
+        timeout = float(argv[2]) if len(argv) == 3 else 20.0
+    except ValueError:
+        print("timeout must be numeric", file=sys.stderr)
+        return 2
+
+    path = OUTBOX / f"{job_id}.result.json"
+    deadline = time.monotonic() + max(0.1, timeout)
+    while time.monotonic() < deadline:
+        if path.exists():
+            print(path.read_text(encoding="utf-8"), end="")
+            return 0
+        time.sleep(0.1)
+
+    print(f"timeout waiting for {path}", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

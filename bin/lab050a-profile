@@ -1,0 +1,42 @@
+#!/bin/bash
+# Переключение локального профиля изоляции legacy050. Только root.
+set -euo pipefail
+
+profile="${1:-}"
+case "$profile" in
+    p1|p2|p3) ;;
+    *)
+        echo "usage: lab050a-profile p1|p2|p3" >&2
+        exit 2
+        ;;
+esac
+
+src="/opt/lab050a/profiles/${profile}.conf"
+if [ ! -r "$src" ]; then
+    echo "missing profile file: $src" >&2
+    exit 1
+fi
+
+install -d -m 0755 -o root -g root /etc/systemd/system/legacy050.service.d
+install -m 0644 -o root -g root "$src" /etc/systemd/system/legacy050.service.d/10-profile.conf
+systemctl daemon-reload
+systemctl restart legacy050.service
+
+for _ in $(seq 1 25); do
+    if systemctl is-active --quiet legacy050.service; then
+        break
+    fi
+    sleep 0.2
+done
+
+if ! systemctl is-active --quiet legacy050.service; then
+    echo "legacy050.service is not active after switching to ${profile}" >&2
+    systemctl status legacy050.service --no-pager || true
+    exit 1
+fi
+
+echo "active profile: ${profile}"
+systemctl show legacy050.service \
+    -p User -p Group -p PrivateTmp -p ProtectSystem -p ProtectHome \
+    -p NoNewPrivileges -p MemoryMax -p MemoryHigh -p MemorySwapMax \
+    -p CPUQuotaPerSecUSec -p TasksMax --no-pager

@@ -1,0 +1,37 @@
+#!/bin/bash
+# Очистка рабочих данных legacy050 перед новым прогоном. Control050 не затрагивается.
+set -euo pipefail
+
+profile="${1:-}"
+case "$profile" in
+    p1|p2|p3) ;;
+    *)
+        echo "usage: lab050a-reset p1|p2|p3" >&2
+        exit 2
+        ;;
+esac
+
+systemctl stop legacy050.service 2>/dev/null || true
+systemctl reset-failed legacy050.service 2>/dev/null || true
+
+for dir in inbox work outbox state quarantine tmp; do
+    find "/srv/lab050a/${dir}" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+done
+
+chown legacy050:lab050a-ops /srv/lab050a/inbox
+chmod 2770 /srv/lab050a/inbox
+setfacl -d -m u::rw-,u:legacy050:rw-,g::rw-,m::rw-,o::--- /srv/lab050a/inbox
+
+for dir in outbox state quarantine; do
+    chown legacy050:lab050a-read "/srv/lab050a/${dir}"
+    chmod 2750 "/srv/lab050a/${dir}"
+done
+
+for dir in work tmp; do
+    chown legacy050:legacy050 "/srv/lab050a/${dir}"
+    chmod 0700 "/srv/lab050a/${dir}"
+done
+
+rm -f /tmp/lab050a-host-marker
+
+echo "reset profile=${profile}: work data cleared; control050 and evidence kept"

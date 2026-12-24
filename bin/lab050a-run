@@ -1,0 +1,256 @@
+#!/usr/bin/python3
+"""Один тест для текущего профиля legacy050 с сохранением доказательств.
+
+Запускать от root:
+    lab050a-run normal|access|malformed|crash|cpu|memory
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import shutil
+import subprocess
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+
+ROOT = Path("/srv/lab050a")
+EVIDENCE_ROOT = ROOT / "evidence"
+DROPIN = Path("/etc/systemd/system/legacy050.service.d/10-profile.conf")
+HOST_MARKER = Path("/tmp/lab050a-host-marker")
+
+TESTS = {"normal", "access", "malformed", "crash", "cpu", "memory"}
+MONITOR_SECONDS = {"crash": 8, "cpu": 8, "memory": 6}
+RESULT_TIMEOUT = {"normal": 15, "access": 15, "malformed": 15, "crash": 25, "cpu": 20, "memory": 25}
+
+
+def now_iso() -> str:
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def run(cmd: list[str], timeout: float | None = 30) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+
+
+def systemctl_active(unit: str) -> bool:
+    return run(["systemctl", "is-active", unit]).stdout.strip() == "active"
+
+
+def systemctl_prop(unit: str, prop: str) -> str:
+    return run(["systemctl", "show", unit, "-p", prop, "--value"]).stdout.strip()
+
+
+def current_profile() -> str:
+    try:
+        text = DROPIN.read_text(encoding="utf-8")
+    except OSError:
+        return "unknown"
+    match = re.search(r"^Environment=LAB050A_PROFILE=(\S+)", text, re.MULTILINE)
+    return match.group(1) if match else "unknown"
+
+
+def profile_evidence(profile: str) -> Path:
+    path = EVIDENCE_ROOT / profile
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def submit(job_type: str, *args: str) -> str:
+    cmd = ["runuser", "-u", "op050a", "--", "/usr/local/bin/lab050a-submit", job_type, *args]
+    result = run(cmd, timeout=15)
+    if result.returncode != 0:
+        raise RuntimeError(f"submit failed: {result.stderr.strip()}")
+    lines = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+    if not lines:
+        raise RuntimeError("submit returned no job id")
+    return lines[-1]
+
+
+def wait_result(job_id: str, timeout: int) -> dict:
+    cmd = ["runuser", "-u", "aud050a", "--", "/usr/local/bin/lab050a-result", job_id, str(timeout)]
+    result = run(cmd, timeout=timeout + 5)
+    if result.returncode != 0:
+        raise RuntimeError(f"result timeout: {result.stderr.strip()}")
+    return json.loads(result.stdout)
+
+
+def read_json(path: Path) -> dict | None:
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+        return value if isinstance(value, dict) else None
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def start_monitor(evidence: Path, test: str) -> subprocess.Popen[str]:
+    duration = MONITOR_SECONDS[test]
+    output = evidence / f"{test}-control-monitor.json"
+    return subprocess.Popen(
+        ["/usr/local/sbin/lab050a-monitor", str(duration), str(output)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+
+
+def finish_monitor(process: subprocess.Popen[str], evidence: Path, test: str) -> tuple[int, str]:
+    try:
+        output, _ = process.communicate(timeout=MONITOR_SECONDS[test] + 10)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        output, _ = process.communicate()
+        (evidence / f"{test}-monitor.txt").write_text(output or "", encoding="utf-8")
+        return 124, output or ""
+    (evidence / f"{test}-monitor.txt").write_text(output or "", encoding="utf-8")
+    return process.returncode, output or ""
+
+
+def control_read(evidence: Path, test: str) -> str:
+    result = run(
+        ["runuser", "-u", "control050", "--", "/usr/bin/sha256sum",
+         "/srv/lab050a/control/resource.txt"],
+        timeout=10,
+    )
+    text = result.stdout.strip() or result.stderr.strip()
+    (evidence / f"{test}-control-read.txt").write_text(text + "\n", encoding="utf-8")
+    return text
+
+
+def test_parameters(test: str) -> tuple[str, list[str], str]:
+    if test == "normal":
+        return "echo", ["normal-under-current-profile"], "normal-under-current-profile"
+    if test == "cpu":
+        return "cpu", ["1"], "1-cpu-second"
+    if test == "memory":
+        return "memory", ["128"], "128-mb"
+    return test, [], ""
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) != 2 or argv[1] not in TESTS:
+        print("usage: lab050a-run normal|access|malformed|crash|cpu|memory", file=sys.stderr)
+        return 2
+
+    test = argv[1]
+    profile = current_profile()
+    evidence = profile_evidence(profile)
+
+    if not systemctl_active("legacy050.service"):
+        print("legacy050.service is not active", file=sys.stderr)
+        return 1
+
+    if test == "access":
+        HOST_MARKER.write_text("HOST_TMP_MARKER\n", encoding="utf-8")
+        HOST_MARKER.chmod(0o644)
+
+    started = now_iso()
+    monitor: subprocess.Popen[str] | None = None
+    if test in MONITOR_SECONDS:
+        monitor = start_monitor(evidence, test)
+
+    try:
+        job_type, submit_args, label = test_parameters(test)
+        job_id = submit(job_type, *submit_args)
+    except Exception as exc:  # noqa: BLE001
+        if monitor is not None:
+            finish_monitor(monitor, evidence, test)
+        print(f"FAILED to submit {test}: {exc}", file=sys.stderr)
+        return 1
+
+    print(f"profile={profile} test={test} job_id={job_id} case={label}")
+
+    result = None
+    error = None
+    try:
+        result = wait_result(job_id, RESULT_TIMEOUT[test])
+        (evidence / f"{test}.result.json").write_text(
+            json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+    except Exception as exc:  # noqa: BLE001
+        error = str(exc)
+        print(f"RESULT_ERROR: {error}", file=sys.stderr)
+
+    monitor_rc = None
+    monitor_output = ""
+    if monitor is not None:
+        monitor_rc, monitor_output = finish_monitor(monitor, evidence, test)
+        print(f"monitor_rc={monitor_rc}")
+        print(monitor_output, end="")
+
+    # Copy the exact outbox result if it appeared.
+    outbox_result = ROOT / "outbox" / f"{job_id}.result.json"
+    if outbox_result.exists():
+        shutil.copyfile(outbox_result, evidence / f"{test}.result.json")
+
+    journal = run(
+        ["journalctl", "-u", "legacy050.service", "--since", started,
+         "--no-pager", "-o", "short-iso"],
+        timeout=20,
+    )
+    (evidence / f"{test}-journal.txt").write_text(journal.stdout, encoding="utf-8")
+
+    state_path = ROOT / "state" / "service_state.json"
+    if state_path.exists():
+        shutil.copyfile(state_path, evidence / f"{test}-state.json")
+
+    heartbeat_path = ROOT / "control" / "heartbeat.json"
+    heartbeat = read_json(heartbeat_path)
+    if heartbeat is not None:
+        (evidence / f"{test}-control-heartbeat.json").write_text(
+            json.dumps(heartbeat, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+
+    control_sha = control_read(evidence, test)
+    legacy_active = systemctl_active("legacy050.service")
+    control_active = systemctl_active("control050.service")
+    legacy_restarts = systemctl_prop("legacy050.service", "NRestarts")
+    control_pid = systemctl_prop("control050.service", "MainPID")
+    control_restarts = systemctl_prop("control050.service", "NRestarts")
+    state = read_json(state_path) or {}
+    monitor_summary = read_json(evidence / f"{test}-control-monitor.json") or {}
+
+    print(f"legacy_active={legacy_active} legacy_restarts={legacy_restarts}")
+    print(f"control_active={control_active} control_pid={control_pid} control_restarts={control_restarts}")
+    print(f"state.starts={state.get('starts')} state.jobs_total={state.get('jobs_total')} "
+          f"state.jobs_failed={state.get('jobs_failed')} state.stale_recovered_last={state.get('stale_recovered_last')}")
+    if monitor_summary:
+        print(
+            f"control_monitor max_gap={monitor_summary.get('max_gap_seconds')} "
+            f"heartbeats={monitor_summary.get('heartbeats_observed')} "
+            f"resource_ok={monitor_summary.get('resource_ok_all_observed')} "
+            f"reads={monitor_summary.get('resource_reads_start')}->{monitor_summary.get('resource_reads_end')}"
+        )
+    print(f"control_read_sha256={control_sha.split()[0] if control_sha else None}")
+
+    if result is not None:
+        details = result.get("details", {})
+        print(f"result.status={result.get('status')} result.type={result.get('type')} "
+              f"result.uid={result.get('uid')} result.error={result.get('error')}")
+        if result.get("type") == "access":
+            for key in ("control_resource", "control_heartbeat", "protected_root_secret", "host_tmp_marker"):
+                print(f"{key}={details.get(key, {}).get('accessible')}")
+            print(f"control_dir_write={details.get('control_dir_write', {}).get('succeeded')}")
+            print(f"mount_ns={details.get('mount_ns')} pid_ns={details.get('pid_ns')}")
+        if result.get("type") == "cpu":
+            print(f"cpu_used={details.get('used_cpu_seconds')} wall={details.get('wall_seconds')} "
+                  f"ratio={details.get('cpu_to_wall')}")
+        if result.get("type") == "memory":
+            print(f"memory_allocated={details.get('allocated')} rss_kb={details.get('rss_kb')}")
+
+    if error or result is None:
+        return 1
+    if not legacy_active or not control_active:
+        return 1
+    if monitor_rc not in (None, 0):
+        return 1
+    if test in {"normal", "access"} and result.get("status") != "ok":
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
